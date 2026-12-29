@@ -2,6 +2,6 @@
 {
     internal static class Metadata
     {
-        public const string Version = "11.2";
+        public const string Version = "12.0.0";
     }
 }

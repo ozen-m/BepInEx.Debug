@@ -1,7 +1,6 @@
-﻿namespace Common
+﻿namespace Common;
+
+internal static class Metadata
 {
-    internal static class Metadata
-    {
-        public const string Version = "12.0.0";
-    }
+    public const string Version = "12.0.0";
 }

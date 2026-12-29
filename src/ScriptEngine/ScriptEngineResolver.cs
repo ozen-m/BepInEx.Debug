@@ -1,8 +1,4 @@
-﻿using BepInEx.Logging;
-using Mono.Cecil;
-using System;
-using System.Collections.Generic;
-using System.IO;
+﻿using Mono.Cecil;
 using System.Reflection;
 
 namespace ScriptEngine

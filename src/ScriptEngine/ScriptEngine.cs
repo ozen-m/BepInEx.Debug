@@ -1,31 +1,26 @@
-﻿using BepInEx;
-using BepInEx.Bootstrap;
+﻿using System.Reflection;
+using System.Text;
+using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
+using BepInEx.Unity.IL2CPP;
+using BepInEx.Unity.IL2CPP.Configuration;
 using Common;
 using HarmonyLib;
 using Mono.Cecil;
-using System;
-using System.Collections;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Reflection;
-using System.Security.Policy;
-using System.Text;
 using UnityEngine;
 
 namespace ScriptEngine
 {
     [BepInPlugin(GUID, "Script Engine", Version)]
-    public class ScriptEngine : BaseUnityPlugin
+    public class ScriptEngine : BasePlugin
     {
         public const string GUID = "com.bepis.bepinex.scriptengine";
         public const string Version = Metadata.Version;
 
-        public string ScriptDirectory => Path.Combine(Paths.BepInExRootPath, "scripts");
+        private readonly List<BasePlugin> _loadedPlugins = [];
 
-        private GameObject scriptManager;
+        public string ScriptDirectory => Path.Combine(Paths.BepInExRootPath, "scripts");
 
         private ConfigEntry<bool> LoadOnStart { get; set; }
         private ConfigEntry<KeyboardShortcut> ReloadKey { get; set; }
@@ -38,11 +33,10 @@ namespace ScriptEngine
         private static readonly string DumpedAssembliesPath = Utility.CombinePaths(Paths.BepInExRootPath, "ScriptEngineDumpedAssemblies");
 
         private FileSystemWatcher fileSystemWatcher;
-        private bool shouldReload;
-        private float autoReloadTimer;
         private ScriptEngineResolver currentResolver;
+        private ScriptEngineRunner _runner;
 
-        private void Awake()
+        public override void Load()
         {
             LoadOnStart = Config.Bind("General", "LoadOnStart", false, new ConfigDescription("Load all plugins from the scripts folder when starting the application. This is done from inside of Chainloader's Awake, therefore not all plugis might be loaded yet. BepInDependency attributes are ignored."));
             ReloadKey = Config.Bind("General", "ReloadKey", new KeyboardShortcut(KeyCode.F6), new ConfigDescription("Press this key to reload all the plugins from the scripts folder"));
@@ -51,6 +45,8 @@ namespace ScriptEngine
             EnableFileSystemWatcher = Config.Bind("AutoReload", "EnableFileSystemWatcher", false, new ConfigDescription("Watches the scripts directory for file changes and automatically reloads all plugins if any of the files gets changed (added/removed/modified)."));
             AutoReloadDelay = Config.Bind("AutoReload", "AutoReloadDelay", 3.0f, new ConfigDescription("Delay in seconds from detecting a change to files in the scripts directory to plugins being reloaded. Affects only EnableFileSystemWatcher."));
             DumpAssemblies = Config.Bind<bool>("AutoReload", "DumpAssemblies", false, "If enabled, BepInEx will save patched assemblies & symbols into BepInEx/ScriptEngineDumpedAssemblies.\nThis can be used by developers to inspect and debug plugins loaded by ScriptEngine.");
+
+            _runner = ScriptEngineRunner.Create(this);
 
             if (Directory.Exists(DumpedAssembliesPath))
                 Directory.Delete(DumpedAssembliesPath, true);
@@ -62,54 +58,51 @@ namespace ScriptEngine
                 StartFileSystemWatcher();
         }
 
-        private void Update()
-        {
-            if (ReloadKey.Value.IsDown())
-            {
-                ReloadPlugins();
-            }
-            else if (shouldReload)
-            {
-                autoReloadTimer -= Time.unscaledDeltaTime;
-                if (autoReloadTimer <= .0f)
-                    ReloadPlugins();
-            }
-        }
-
         private void ReloadPlugins()
         {
-            shouldReload = false;
+            _runner.shouldReload = false;
 
-            if (scriptManager != null)
+            if (_loadedPlugins.Count > 0)
             {
-                if (!QuietMode.Value) Logger.Log(LogLevel.Info, "Unloading old plugin instances");
-
-                foreach (var previouslyLoadedPlugin in scriptManager.GetComponents<BaseUnityPlugin>())
+                if (!QuietMode.Value) Log.Log(LogLevel.Info, "Unloading old plugin instances");
+                for (var i = _loadedPlugins.Count - 1; i >= 0; i--)
                 {
-                    var metadataGUID = previouslyLoadedPlugin.Info.Metadata.GUID;
-                    if (Chainloader.PluginInfos.ContainsKey(metadataGUID))
-                        Chainloader.PluginInfos.Remove(metadataGUID);
+                    var plugin = _loadedPlugins[i];
+                    var metadata = MetadataHelper.GetMetadata(plugin);
+                    if (metadata == null)
+                    {
+                        if (!QuietMode.Value) Log.Log(LogLevel.Warning, "A plugin's metadata was unexpectedly not found");
+                        _loadedPlugins.RemoveAt(i);
+
+                        continue;
+                    }
+
+                    try
+                    {
+                        plugin.Unload();
+                    }
+                    catch (Exception e)
+                    {
+                        Log.Log(LogLevel.Error, $"Exception while unloading plugin: {metadata.Name}\n{e}");
+                    }
+
+                    IL2CPPChainloader.Instance.Plugins.Remove(metadata.GUID);
                 }
-
-                Destroy(scriptManager);
+                _loadedPlugins.Clear();
             }
-
-            scriptManager = new GameObject($"ScriptEngine_{DateTime.Now.Ticks}");
-            DontDestroyOnLoad(scriptManager);
-            scriptManager.hideFlags = HideFlags.HideAndDontSave;
 
             var files = Directory.GetFiles(ScriptDirectory, "*.dll", IncludeSubdirectories.Value ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly);
             if (files.Length > 0)
             {
-                LoadDLLs(files, scriptManager);
+                LoadDLLs(files);
 
                 if (!QuietMode.Value)
-                    Logger.LogMessage("Reloaded all plugins!");
+                    Log.LogMessage("Reloaded all plugins!");
             }
             else
             {
                 if (!QuietMode.Value)
-                    Logger.LogMessage("No plugins to reload");
+                    Log.LogMessage("No plugins to reload");
             }
         }
 
@@ -133,7 +126,7 @@ namespace ScriptEngine
 
                 var assembly = Assembly.LoadFile(assemblyDumpPath);
                 if (!QuietMode.Value)
-                    Logger.Log(LogLevel.Info, $"Loaded dumped Assembly from {assemblyDumpPath}");
+                    Log.Log(LogLevel.Info, $"Loaded dumped Assembly from {assemblyDumpPath}");
 
                 return assembly;
             }
@@ -146,7 +139,7 @@ namespace ScriptEngine
             }
         }
 
-        private void LoadDLLs(IEnumerable<string> paths, GameObject obj)
+        private void LoadDLLs(IEnumerable<string> paths)
         {
             var suffix = $"-{DateTime.Now.Ticks}";
 
@@ -194,7 +187,7 @@ namespace ScriptEngine
             AppDomain.CurrentDomain.AssemblyResolve += resolver.LoadHandler;
 
             // Load assemblies.
-            var assemblies = resolver.GetDefinitions().Select(resolver.LoadAssembly).ToList();
+            var assemblies = resolver.GetDefinitions().Select(resolver.LoadAssembly).ToArray();
 
             // Reload plugins.
             foreach (var (definition, assembly) in assemblies)
@@ -203,46 +196,41 @@ namespace ScriptEngine
                 {
                     try
                     {
-                        if (!typeof(BaseUnityPlugin).IsAssignableFrom(type)) continue;
+                        if (!typeof(BasePlugin).IsAssignableFrom(type)) continue;
 
                         var metadata = MetadataHelper.GetMetadata(type);
                         if (metadata == null) continue;
 
                         if (!QuietMode.Value)
-                            Logger.Log(LogLevel.Info, $"Loading {metadata.GUID}");
+                            Log.Log(LogLevel.Info, $"Loading {metadata.GUID}");
 
-                        if (Chainloader.PluginInfos.TryGetValue(metadata.GUID, out var existingPluginInfo))
+                        if (IL2CPPChainloader.Instance.Plugins.TryGetValue(metadata.GUID, out var existingPluginInfo))
                             throw new InvalidOperationException($"A plugin with GUID {metadata.GUID} is already loaded! ({existingPluginInfo.Metadata.Name} v{existingPluginInfo.Metadata.Version})");
 
                         var typeDefinition = definition.MainModule.Types.First(x => x.FullName == type.FullName);
-                        var pluginInfo = Chainloader.ToPluginInfo(typeDefinition);
-
-                        StartCoroutine(DelayAction(() =>
+                        var pluginInfo = IL2CPPChainloader.ToPluginInfo(typeDefinition, assembly.Location);
+                        try
                         {
-                            try
-                            {
-                                // Need to add to PluginInfos first because BaseUnityPlugin constructor (called by AddComponent below)
-                                // looks in PluginInfos for an existing PluginInfo and uses it instead of creating a new one.
-                                Chainloader.PluginInfos[metadata.GUID] = pluginInfo;
+                            var instance = IL2CPPChainloader.Instance.LoadPlugin(pluginInfo, assembly);
 
-                                var instance = obj.AddComponent(type);
+                            // Fill in properties that are normally set by Chainloader
+                            var tv = Traverse.Create(pluginInfo);
+                            tv.Property<BasePlugin>(nameof(pluginInfo.Instance)).Value = instance;
+                            // Loading the assembly from memory causes Location to be lost
+                            tv.Property<string>(nameof(pluginInfo.Location)).Value = resolver.GetPath(definition);
 
-                                // Fill in properties that are normally set by Chainloader
-                                var tv = Traverse.Create(pluginInfo);
-                                tv.Property<BaseUnityPlugin>(nameof(pluginInfo.Instance)).Value = (BaseUnityPlugin)instance;
-                                // Loading the assembly from memory causes Location to be lost
-                                tv.Property<string>(nameof(pluginInfo.Location)).Value = resolver.GetPath(definition);
-                            }
-                            catch (Exception e)
-                            {
-                                Logger.LogError($"Failed to load plugin {metadata.GUID} because of exception: {e}");
-                                Chainloader.PluginInfos.Remove(metadata.GUID);
-                            }
-                        }));
+                            _loadedPlugins.Add(instance);
+                            IL2CPPChainloader.Instance.Plugins[metadata.GUID] = pluginInfo;
+                        }
+                        catch (Exception e)
+                        {
+                            Log.LogError($"Failed to load plugin {metadata.GUID} because of exception: {e}");
+                            IL2CPPChainloader.Instance.Plugins.Remove(metadata.GUID);
+                        }
                     }
                     catch (Exception e)
                     {
-                        Logger.LogError($"Failed to load plugin {type.Name} because of exception: {e}");
+                        Log.LogError($"Failed to load plugin {type.Name} because of exception: {e}");
                     }
                 }
             }
@@ -269,9 +257,9 @@ namespace ScriptEngine
         private void FileChangedEventHandler(object sender, FileSystemEventArgs args)
         {
             if (!QuietMode.Value)
-                Logger.LogInfo($"File {Path.GetFileName(args.Name)} changed. Delayed recompiling...");
-            shouldReload = true;
-            autoReloadTimer = AutoReloadDelay.Value;
+                Log.LogInfo($"File {Path.GetFileName(args.Name)} changed. Delayed recompiling...");
+            _runner.shouldReload = true;
+            _runner.autoReloadTimer = AutoReloadDelay.Value;
         }
 
         private IEnumerable<Type> GetTypesSafe(Assembly ass)
@@ -288,15 +276,38 @@ namespace ScriptEngine
                     sbMessage.AppendLine(l.ToString());
                 sbMessage.AppendLine("\r\n-- StackTrace --");
                 sbMessage.AppendLine(ex.StackTrace);
-                Logger.LogError(sbMessage.ToString());
+                Log.LogError(sbMessage.ToString());
                 return ex.Types.Where(x => x != null);
             }
         }
 
-        private IEnumerator DelayAction(Action action)
+        public class ScriptEngineRunner(IntPtr pointer) : MonoBehaviour(pointer)
         {
-            yield return null;
-            action();
+            private ScriptEngine _plugin;
+            internal bool shouldReload;
+            internal float autoReloadTimer;
+
+            public static ScriptEngineRunner Create(ScriptEngine plugin)
+            {
+                var runner = IL2CPPChainloader.AddUnityComponent<ScriptEngineRunner>();
+                runner._plugin = plugin;
+                return runner;
+            }
+
+            private void Update()
+            {
+                if (_plugin.ReloadKey.Value.IsDown())
+                {
+                    _plugin.ReloadPlugins();
+                }
+                else if (shouldReload)
+                {
+                    autoReloadTimer -= Time.unscaledDeltaTime;
+                    if (autoReloadTimer <= .0f)
+                        _plugin.ReloadPlugins();
+                }
+            }
+
         }
     }
 }
